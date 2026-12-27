@@ -600,18 +600,44 @@ function broadcastRoomState(room) {
   }
 }
 
+const KNOWN_FACTION_IDS = new Set(FACTIONS.map(f => f.id));
+
+/**
+ * Validate untrusted room creation input. Returns { error } or normalized values.
+ */
+function parseRoomOptions(body) {
+  const input = body && typeof body === 'object' ? body : {};
+  const { playerNames = [], selectedFactions = [], expansions } = input;
+
+  if (!Array.isArray(playerNames) || !playerNames.every(n => n === null || typeof n === 'string')) {
+    return { error: 'Player names must be a list of text values' };
+  }
+  if (!Array.isArray(selectedFactions) || !selectedFactions.every(id => KNOWN_FACTION_IDS.has(id))) {
+    return { error: 'Selected factions must be a list of known factions' };
+  }
+
+  const hasExpansions = expansions && typeof expansions === 'object';
+  return {
+    playerNames,
+    selectedFactions: [...new Set(selectedFactions)],
+    expansions: {
+      pok: hasExpansions ? Boolean(expansions.pok) : true,
+      thundersEdge: hasExpansions ? Boolean(expansions.thundersEdge) : true,
+    },
+    tileMode: input.tileMode === 'random' ? 'random' : 'balanced',
+    gameMode: input.gameMode === 'draft' ? 'draft' : 'map',
+  };
+}
+
 // REST API for room creation and querying
 app.post('/api/rooms', (req, res) => {
   try {
-    const {
-      playerCount = 6,
-      playerNames = [],
-      expansions = { pok: true, thundersEdge: true },
-      tileMode = 'balanced', // 'random' | 'balanced'
-      balanceTiers = null,
-      gameMode = 'map', // 'map' | 'draft'
-      selectedFactions = []
-    } = req.body;
+    const options = parseRoomOptions(req.body);
+    if (options.error) {
+      return res.status(400).json({ error: options.error });
+    }
+    const { playerNames, expansions, tileMode, gameMode, selectedFactions } = options;
+    const { playerCount = 6, balanceTiers = null } = req.body || {};
 
     const count = Math.min(Math.max(parseInt(playerCount, 10) || 6, 3), 8);
     const formattedPlayers = [];
@@ -711,7 +737,19 @@ app.get('/api/rooms/:id', (req, res) => {
 
 // Socket.io for real-time room and claim synchronization
 io.on('connection', (socket) => {
-  socket.on('join_room', ({ roomId, userId }) => {
+  // Payloads come from untrusted clients: a malformed message must never take the whole server down
+  const on = (event, handler) => {
+    socket.on(event, (payload) => {
+      try {
+        handler(payload && typeof payload === 'object' ? payload : {});
+      } catch (err) {
+        console.error(`[Socket] Failed to handle "${event}":`, err);
+        socket.emit('room_error', { message: 'The server could not process this action' });
+      }
+    });
+  };
+
+  on('join_room', ({ roomId, userId }) => {
     const room = getRoom(roomId);
     if (!room) {
       socket.emit('room_error', { message: 'Room not found', fatal: true });
@@ -741,7 +779,7 @@ io.on('connection', (socket) => {
     socket.emit('room_state', sanitizeRoomForUser(room, userId));
   });
 
-  socket.on('claim_slot', ({ roomId, slotId, userId }) => {
+  on('claim_slot', ({ roomId, slotId, userId }) => {
     const room = getRoom(roomId);
     if (!room) {
       socket.emit('room_error', { message: 'Room not found' });
@@ -815,7 +853,7 @@ io.on('connection', (socket) => {
     broadcastRoomState(room);
   });
 
-  socket.on('unclaim_slot', ({ roomId, slotId, userId }) => {
+  on('unclaim_slot', ({ roomId, slotId, userId }) => {
     const room = getRoom(roomId);
     if (!room || room.status !== 'lobby') return;
 
@@ -835,7 +873,7 @@ io.on('connection', (socket) => {
   });
 
   // One-time host claim for legacy rooms created before host tracking existed
-  socket.on('claim_host', ({ roomId }) => {
+  on('claim_host', ({ roomId }) => {
     const room = getRoom(roomId);
     if (!room) {
       socket.emit('room_error', { message: 'Room not found' });
@@ -867,7 +905,7 @@ io.on('connection', (socket) => {
   });
 
   // Host-only unclaim: allows the room author to release a player's slot in any active phase
-  socket.on('host_unclaim_slot', ({ roomId, slotId }) => {
+  on('host_unclaim_slot', ({ roomId, slotId }) => {
     const room = getRoom(roomId);
     if (!room) {
       socket.emit('room_error', { message: 'Room not found' });
@@ -908,7 +946,7 @@ io.on('connection', (socket) => {
   });
 
   // DEV TOOLBAR: Auto-fill remaining open slots with simulated players
-  socket.on('dev_autofill_room', ({ roomId, currentUserId }) => {
+  on('dev_autofill_room', ({ roomId, currentUserId }) => {
     if (process.env.ENABLE_DEV_TOOLS !== 'true') return;
     const room = getRoom(roomId);
     if (!room) return;
@@ -957,7 +995,7 @@ io.on('connection', (socket) => {
   });
 
   // DEV TOOLBAR: Auto-submit bans for other players (bots) to advance to drafting phase immediately
-  socket.on('dev_autoban_room', ({ roomId }) => {
+  on('dev_autoban_room', ({ roomId }) => {
     if (process.env.ENABLE_DEV_TOOLS !== 'true') return;
     const room = getRoom(roomId);
     if (!room || room.status !== 'faction_ban') return;
@@ -978,7 +1016,7 @@ io.on('connection', (socket) => {
   });
 
   // DEV TOOLBAR: Auto-submit random valid draft picks for remaining bots/players in the current round
-  socket.on('dev_autodraft_round', ({ roomId }) => {
+  on('dev_autodraft_round', ({ roomId }) => {
     if (process.env.ENABLE_DEV_TOOLS !== 'true') return;
     const room = getRoom(roomId);
     if (!room || room.status !== 'drafting' || !room.draftState) return;
@@ -1049,7 +1087,7 @@ io.on('connection', (socket) => {
   });
 
   // DEV TOOLBAR: Instantly randomly distribute all remaining draft elements among participants and complete the draft
-  socket.on('dev_autodraft_all', ({ roomId }) => {
+  on('dev_autodraft_all', ({ roomId }) => {
     if (process.env.ENABLE_DEV_TOOLS !== 'true') return;
     const room = getRoom(roomId);
     if (!room || room.status !== 'drafting' || !room.draftState) return;
@@ -1164,7 +1202,7 @@ io.on('connection', (socket) => {
     broadcastRoomState(room);
   });
 
-  socket.on('draft_pick', ({ roomId, slotId, itemType, itemId }) => {
+  on('draft_pick', ({ roomId, slotId, itemType, itemId }) => {
     const room = getRoom(roomId);
     if (!room || room.status !== 'drafting') {
       socket.emit('room_error', { message: 'Room not in drafting phase' });
@@ -1314,7 +1352,7 @@ io.on('connection', (socket) => {
     broadcastRoomState(room);
   });
 
-  socket.on('submit_faction_ban', ({ roomId, slotId, factionId }) => {
+  on('submit_faction_ban', ({ roomId, slotId, factionId }) => {
     const room = getRoom(roomId);
     if (!room || room.status !== 'faction_ban') {
       socket.emit('room_error', { message: 'Room not in faction ban phase' });
@@ -1359,7 +1397,7 @@ io.on('connection', (socket) => {
     broadcastRoomState(room);
   });
 
-  socket.on('place_tile', ({ roomId, slotId, tileId, hexId }) => {
+  on('place_tile', ({ roomId, slotId, tileId, hexId }) => {
     const room = getRoom(roomId);
     if (!room || room.status !== 'map_building') {
       socket.emit('room_error', { message: 'Room not in map building phase' });
@@ -1449,7 +1487,7 @@ io.on('connection', (socket) => {
   });
 
   // DEV TOOLBAR: Instantly complete map by placing remaining tiles
-  socket.on('dev_complete_map', ({ roomId }) => {
+  on('dev_complete_map', ({ roomId }) => {
     if (process.env.ENABLE_DEV_TOOLS !== 'true') return;
     const room = getRoom(roomId);
     if (!room || room.status !== 'map_building') return;
@@ -1501,7 +1539,7 @@ io.on('connection', (socket) => {
   });
 
   // Post-Draft Faction Selection: Active player chooses 1 of their 2 drafted factions
-  socket.on('select_faction', ({ roomId, slotId, factionId }) => {
+  on('select_faction', ({ roomId, slotId, factionId }) => {
     const room = getRoom(roomId);
     if (!room || room.status !== 'faction_selection') {
       socket.emit('room_error', { message: 'Room not in faction selection phase' });
@@ -1551,7 +1589,7 @@ io.on('connection', (socket) => {
   });
 
   // DEV TOOLBAR: Auto-select factions for all players and complete
-  socket.on('dev_auto_select_factions', ({ roomId }) => {
+  on('dev_auto_select_factions', ({ roomId }) => {
     if (process.env.ENABLE_DEV_TOOLS !== 'true') return;
     const room = getRoom(roomId);
     if (!room || room.status !== 'faction_selection') return;
@@ -1569,7 +1607,7 @@ io.on('connection', (socket) => {
   });
 
   // DEV TOOLBAR: Reset room back to lobby and clear all claims
-  socket.on('dev_reset_room', ({ roomId }) => {
+  on('dev_reset_room', ({ roomId }) => {
     if (process.env.ENABLE_DEV_TOOLS !== 'true') return;
     const room = getRoom(roomId);
     if (!room) return;

@@ -333,6 +333,10 @@
 - **Reverse Proxy Requirement (Nginx/Caddy on VPS):**
   - If Nginx sits in front, it must forward `/api/` and `/socket.io/` (with WebSocket upgrade headers `Upgrade` and `Connection "upgrade"`) to `http://127.0.0.1:4000` (or whatever `PORT` is configured in PM2).
   - Alternatively, Nginx can proxy all requests (`location /`) to `http://127.0.0.1:4000` since Express handles both static frontend and API/WebSocket routes directly.
+- **Unprivileged User:** The app, PM2 and deployments run as the `ti4` user (no root, no sudo), which owns `/var/www/ti4_bag_draft`. Inspect the process with `sudo -iu ti4 pm2 list`. Autostart is the `pm2-ti4` systemd service.
+- **Deployment:** Every push to `main` runs `.github/workflows/deploy.yml`, which connects as `ti4`, runs `npm ci --ignore-scripts`, builds the client and restarts PM2.
+- **Dependencies:** Exact versions are pinned by the single root `package-lock.json` (npm workspaces). Run `npm install` in the repository root and commit the lock file whenever dependencies change; `npm ci` fails if it is out of date.
+- **Untrusted Input:** Room creation input goes through `parseRoomOptions`, and socket handlers are registered with the `on` wrapper in `server/index.js`, so malformed messages cannot crash the process.
 - **Production Nginx Config Template:**
   ```nginx
   server {

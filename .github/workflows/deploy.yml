@@ -11,21 +11,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Deploying code via SSH
-        uses: appleboy/ssh-action@v1.0.3
+        # Pinned to the exact commit of v1.0.3: this action receives the server SSH key
+        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262
         with:
           host: ${{ secrets.HOST }}
-          username: ${{ secrets.USERNAME }}
+          # Unprivileged user that owns the app; it has no root access
+          username: ti4
           key: ${{ secrets.SSH_KEY }}
           script: |
+            # Останавливаемся на первой ошибке: сломанная сборка не должна перезапускать сайт
+            set -e
             cd /var/www/ti4_bag_draft
-            git pull origin main
-            
-            # Установка зависимостей
-            npm install
-            npm install --prefix client
-            npm run build --prefix client
-            npm install --prefix server
-            
+            git pull --ff-only origin main
+
+            # Ставим ровно те версии, что записаны в package-lock.json, без установочных скриптов
+            npm ci --ignore-scripts --no-audit --no-fund
+            npm run build
+
             # Перезапуск PM2 с именем процесса ti4_bag_draft
             pm2 delete ti4_bag_draft || true
             PORT=4000 pm2 start server/index.js --name "ti4_bag_draft" --update-env
